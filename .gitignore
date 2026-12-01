@@ -1,0 +1,6 @@
+.claude/
+node_modules/
+*.xlsx
+gym-tracker-backup-*.json
+.DS_Store
+Thumbs.db

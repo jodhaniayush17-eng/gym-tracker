@@ -1,0 +1,13 @@
+{
+  "name": "Gym Tracker",
+  "short_name": "Gym",
+  "description": "Personal workout, cardio and body-weight tracker",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0f1218",
+  "theme_color": "#0f1218",
+  "icons": [
+    { "src": "icons/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable" }
+  ]
+}
