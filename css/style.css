@@ -142,8 +142,8 @@ table.cardio td, table.pr-table td { font-size: 13.5px; padding: 7px 4px; }
 td.up { color: #fca5a5; }
 td.down { color: #86efac; }
 
-.cardio-form { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 8px; }
-.cardio-form select { grid-column: span 3; }
+.cardio-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 8px; align-items: end; }
+.cardio-form select { grid-column: span 2; }
 
 /* plan */
 .week { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 8px; }
@@ -233,6 +233,80 @@ td.down { color: #86efac; }
 .bottomnav button.active span { filter: none; }
 
 .hidden { display: none !important; }
+
+/* top bar pills (running workout / cardio) */
+.brand { cursor: pointer; }
+#topbar-extra { display: flex; gap: 6px; }
+.pill {
+  background: rgba(239, 68, 68, .15); color: #fca5a5; border: 1px solid rgba(239, 68, 68, .5);
+  border-radius: 999px; padding: 4px 10px; font-weight: 700; font-variant-numeric: tabular-nums; cursor: pointer;
+}
+.pill.cardio { background: rgba(96, 165, 250, .15); color: #93c5fd; border-color: rgba(96, 165, 250, .5); }
+
+/* home */
+.hero h2 { margin: 2px 0 0; font-size: 22px; }
+.today-card .wname { margin: 2px 0 0; font-size: 22px; }
+.today-card select { max-width: 180px; }
+.today-card .btn.big { margin-top: 12px; }
+.exlist { margin: 6px 0 0; padding-left: 20px; font-size: 14px; }
+.exlist li { margin: 2px 0; }
+.exlist li.ok { color: #86efac; list-style: none; margin-left: -14px; }
+.done-banner {
+  margin: 12px 0 8px; padding: 10px 12px; border-radius: 10px; font-weight: 600;
+  background: rgba(34, 197, 94, .12); color: #86efac; border: 1px solid rgba(34, 197, 94, .35);
+}
+.weekstrip { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 5px; margin: 8px 0; }
+.wday {
+  background: var(--card2); border: 1px solid var(--line); border-radius: 10px; padding: 6px 2px;
+  display: flex; flex-direction: column; align-items: center; gap: 1px; cursor: pointer; min-width: 0;
+}
+.wday .wd { font-size: 11px; color: var(--muted); }
+.wday .wmark { font-weight: 800; height: 18px; color: var(--muted); }
+.wday .wlabel { font-size: 10.5px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wday .wcardio { font-size: 11px; line-height: 1; }
+.wday.now { border-color: var(--accent); }
+.wday.done { background: rgba(34, 197, 94, .12); border-color: rgba(34, 197, 94, .45); }
+.wday.done .wmark { color: var(--good); }
+.kg-input { width: 90px; }
+.quick { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+
+/* workout session */
+.session-head { position: sticky; top: calc(53px + env(safe-area-inset-top)); z-index: 10; box-shadow: 0 6px 18px rgba(0,0,0,.35); }
+.clock { font-size: 30px; font-weight: 800; font-variant-numeric: tabular-nums; letter-spacing: .5px; }
+.clock.big { font-size: 54px; text-align: center; margin: 6px 0 12px; color: #93c5fd; }
+.progress { height: 6px; background: var(--card2); border-radius: 99px; overflow: hidden; margin: 10px 0 6px; }
+.progress i { display: block; height: 100%; background: var(--good); transition: width .3s; }
+.chip.ok { border-color: rgba(34, 197, 94, .5); color: #86efac; }
+.chip.ok.on { background: var(--good); border-color: var(--good); color: #052e14; }
+.excard.focus { border-color: #3b4252; }
+.excard .row.top { align-items: flex-start; }
+.excard .actions { margin-top: 8px; }
+.mini-map { width: 120px; flex: none; }
+.mini-map .anatomy { max-height: 140px; }
+.mini-map .fig-label { display: none; }
+.btn.good { background: var(--good); color: #052e14; }
+.btn.rest { background: #1e293b; color: #e2e8f0; border: 1px solid #334155; }
+.btn.glow { box-shadow: 0 0 0 2px rgba(239, 68, 68, .5); }
+.btn[disabled] { opacity: .4; pointer-events: none; }
+.sessnav .btn { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* cardio */
+.live { border-color: rgba(96, 165, 250, .4); }
+.linkbox { background: var(--card2); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; margin-bottom: 8px; }
+.cardio-form .field span { font-size: 11.5px; }
+.cardio-form .field input { width: 100%; }
+
+/* more: segmented */
+.seg { display: grid; grid-template-columns: repeat(4, 1fr); background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 4px; gap: 4px; }
+.seg button { background: none; border: 0; border-radius: 9px; padding: 8px 2px; font-size: 13px; cursor: pointer; color: var(--muted); white-space: nowrap; }
+.seg button.on { background: var(--card2); color: var(--text); font-weight: 600; }
+
+/* modals */
+.center { text-align: center; }
+.big-emoji { font-size: 44px; }
+.prbox { background: rgba(245, 158, 11, .12); border: 1px solid rgba(245, 158, 11, .4); color: #fcd34d; border-radius: 10px; padding: 10px 12px; font-size: 14px; }
+.sheet .btn { width: 100%; }
+.sheet .row .btn, .sheet .cardio-form .btn { width: auto; }
 
 @media (max-width: 600px) {
   .map-wrap { grid-template-columns: 1fr; }

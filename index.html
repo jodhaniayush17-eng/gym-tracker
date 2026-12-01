@@ -14,7 +14,7 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="brand"><span class="logo">🏋️</span> Gym Tracker</div>
+    <div class="brand" data-action="go-home"><span class="logo">🏋️</span> Gym Tracker</div>
     <div id="topbar-extra"></div>
   </header>
 
@@ -25,11 +25,11 @@
   <div id="toast" class="toast hidden"></div>
 
   <nav class="bottomnav">
-    <button data-tab="today" class="active"><span>📅</span>Today</button>
-    <button data-tab="plan"><span>🗓️</span>Plan</button>
+    <button data-tab="home" class="active"><span>🏠</span>Home</button>
+    <button data-tab="workout"><span>🏋️</span>Workout</button>
+    <button data-tab="cardio"><span>🏃</span>Cardio</button>
     <button data-tab="progress"><span>📈</span>Progress</button>
-    <button data-tab="body"><span>⚖️</span>Body</button>
-    <button data-tab="more"><span>📤</span>Export</button>
+    <button data-tab="more"><span>☰</span>More</button>
   </nav>
 
   <script src="vendor/xlsx.full.min.js"></script>

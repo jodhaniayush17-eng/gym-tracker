@@ -3,15 +3,14 @@
 Personal workout tracker that runs in the browser (phone and PC). No login and no server: data is saved on the device.
 
 ## Features
-- **Today**: the workout for the day loads automatically from your weekly schedule. Log kg and reps for each set and tick ✓ to mark a set done; blank fields are filled from last time's weight and the target reps. "Last time" and your PR are shown for each exercise.
+- **Home**: today's planned workout with its muscle map and a ▶ Start button, today's cardio, a week strip, weekly stats and quick body-weight entry.
+- **Workout session**: after Start, a workout timer runs and exercises appear one at a time (Previous / Next, or tap a chip to jump). Tick ✓ for each set; blank fields are filled from last time's weight and the target reps. The **rest timer starts only when you tap "Start rest"**. Finish shows a summary with duration, sets, volume and new PRs.
 - **⇄ Swap**: if a machine is busy, pick another exercise that trains the same muscle. You can filter by the equipment that's free and choose whether to update the preset too.
 - **Muscle map**: front and back views. Target muscles show in red, assisting muscles in orange.
-- **Rest timer**: starts on its own when you tick a set (default 90 s, set in Export → Settings). It beeps and vibrates when rest is over.
-- **Cardio and steps**: log type, minutes, km, steps and kcal for any day, including rest days.
-- **Plan**: an editable weekly schedule, presets you can create, duplicate or edit, and custom exercises.
-- **Progress**: graphs of heaviest set and estimated 1RM for each exercise, a PR table, a 14-day steps chart, and history.
-- **Body**: body weight log with a chart and 7-day average.
-- **Export**: choose a date range and press one button to get an `.xlsx` file with five sheets (Workout Log, Daily Summary, Cardio, Body Weight, PRs).
+- **Cardio section**: a live stopwatch (Start → Stop & save, then add km, steps and kcal) or manual entry. It's linked by date to that day's strength workout and shows total active time.
+- **Progress**: graphs of heaviest set and estimated 1RM for each exercise, a PR table, and history with workout durations.
+- **More**: Plan (weekly schedule, presets, custom exercises), Body weight, Export and Settings.
+- **Export**: choose a date range and press one button to get an `.xlsx` file. **Daily Report** combines workout and cardio for each day; **Sessions** lists every strength and cardio session with start/end times. It also includes Workout Log, Cardio, Body Weight and PRs.
 - **Backup and restore**: a JSON file you can use to move data between devices.
 
 ## Run it

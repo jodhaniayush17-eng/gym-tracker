@@ -10,35 +10,53 @@ const todayStr = () => ymd(new Date());
 const addDays = (s, n) => { const d = parseYmd(s); d.setDate(d.getDate() + n); return ymd(d); };
 const weekdayOf = (s) => parseYmd(s).getDay();
 const prettyDate = (s) => parseYmd(s).toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' });
+const longDate = (s) => parseYmd(s).toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long' });
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const num = (v) => (v === '' || v === null || v === undefined || isNaN(+v) ? '' : +v);
 const round1 = (n) => Math.round(n * 10) / 10;
 const uid = () => Math.random().toString(36).slice(2, 9);
 const e1rm = (w, r) => (w > 0 && r > 0 ? round1(r === 1 ? w : w * (1 + r / 30)) : 0);
-const fmtNum = (n) => (n >= 1000 ? n.toLocaleString() : String(round1(n)));
+const fmtNum = (n) => (n >= 1000 ? Math.round(n).toLocaleString() : String(round1(n)));
+const fmtTime = (ts) => (ts ? `${pad(new Date(ts).getHours())}:${pad(new Date(ts).getMinutes())}` : '');
+const fmtClock = (ms) => {
+  const t = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), s = t % 60;
+  return h ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+};
+const setsTxt = (n) => `${n} set${n === 1 ? "" : "s"}`;
+const minutesBetween = (a, b) => (a && b ? Math.max(0, Math.round((b - a) / 60000)) : 0);
 
 /* ---------- state ---------- */
 const KEY = 'gymtracker.v1';
+const VERSION = 2;
 
 function defaultState() {
   return {
-    version: 1,
-    settings: { restSeconds: 90, sound: true, vibrate: true, autoTimer: true },
+    version: VERSION,
+    settings: { restSeconds: 90, sound: true, vibrate: true, autoTimer: false },
     customExercises: {},
     presets: JSON.parse(JSON.stringify(DEFAULT_PRESETS)),
     schedule: { ...DEFAULT_SCHEDULE },
-    logs: {},        // 'YYYY-MM-DD' -> { presetId, exercises:[{exId, target:{sets,reps}, sets:[{w,r,done}]}], cardio:[], notes }
-    bodyweight: {},  // 'YYYY-MM-DD' -> kg
+    // 'YYYY-MM-DD' -> { presetId, exercises:[{exId,target,sets:[{w,r,done,t}]}], cardio:[{id,type,min,km,steps,kcal,start,end}], notes, session:{start,end} }
+    logs: {},
+    bodyweight: {},     // 'YYYY-MM-DD' -> kg
+    active: null,       // running workout: { date, idx }
+    activeCardio: null, // running cardio:  { date, type, start }
   };
+}
+
+function migrate(s) {
+  const d = defaultState();
+  const out = { ...d, ...s, settings: { ...d.settings, ...(s.settings || {}) } };
+  if ((s.version || 1) < 2) out.settings.autoTimer = false; // rest timer is now started manually
+  out.version = VERSION;
+  return out;
 }
 
 function load() {
   try {
     const raw = localStorage.getItem(KEY);
-    if (!raw) return defaultState();
-    const s = JSON.parse(raw);
-    const d = defaultState();
-    return { ...d, ...s, settings: { ...d.settings, ...(s.settings || {}) } };
+    return raw ? migrate(JSON.parse(raw)) : defaultState();
   } catch (e) {
     console.error(e);
     return defaultState();
@@ -58,8 +76,9 @@ function save() {
 }
 
 const ui = {
-  tab: 'today',
+  tab: 'home',
   date: todayStr(),
+  moreTab: 'plan',
   editPreset: null,
   progressEx: null,
   progressRange: 90,
@@ -88,6 +107,12 @@ function musclesFor(exIds) {
   return { primary: [...primary], secondary: [...secondary].filter((m) => !primary.has(m)) };
 }
 
+function presetOptions(selected) {
+  return [`<option value="">Rest Day</option>`]
+    .concat(Object.values(S.presets).map((p) => `<option value="${esc(p.id)}" ${p.id === selected ? 'selected' : ''}>${esc(p.name)}</option>`))
+    .join('');
+}
+
 /* ---------- day logs ---------- */
 function plannedPresetId(date) {
   const log = S.logs[date];
@@ -106,7 +131,7 @@ function exercisesFromPreset(presetId) {
   }));
 }
 
-/* Returns the stored log or a virtual one built from the plan (not saved until edited). */
+/* Stored log, or a virtual one built from the plan (saved only once edited). */
 function getDay(date) {
   if (S.logs[date]) return S.logs[date];
   const presetId = plannedPresetId(date);
@@ -119,15 +144,17 @@ function ensureDay(date) {
     delete v.virtual;
     S.logs[date] = v;
   }
+  S.logs[date].cardio = S.logs[date].cardio || [];
   return S.logs[date];
 }
 
 const setHasData = (s) => num(s.w) !== '' || num(s.r) !== '';
 const setCounts = (s) => s.done || (num(s.r) !== '' && +s.r > 0);
+const strengthDone = (log) => !!log && (log.exercises.some((e) => e.sets.some(setCounts)) || !!log.session?.end);
 
 function dayHasData(log) {
   if (!log) return false;
-  return log.exercises.some((e) => e.sets.some(setHasData)) || (log.cardio || []).length > 0 || !!log.notes;
+  return log.exercises.some((e) => e.sets.some(setHasData)) || (log.cardio || []).length > 0 || !!log.notes || !!log.session;
 }
 
 /* Most recent earlier session that included this exercise. */
@@ -138,6 +165,12 @@ function lastSession(exId, beforeDate) {
     if (e) return { date: d, sets: e.sets.filter(setCounts) };
   }
   return null;
+}
+
+function workoutMinutes(log) {
+  const s = log?.session;
+  if (!s?.start) return 0;
+  return minutesBetween(s.start, s.end || Date.now());
 }
 
 function daySummary(log) {
@@ -152,11 +185,20 @@ function daySummary(log) {
     });
   });
   const cardio = log.cardio || [];
+  const cardioMin = round1(cardio.reduce((a, c) => a + (+c.min || 0), 0));
+  const wMin = log.session?.end ? workoutMinutes(log) : 0;
   return {
     exercises, sets, reps, volume: round1(volume),
-    cardioMin: round1(cardio.reduce((a, c) => a + (+c.min || 0), 0)),
+    workoutMin: wMin,
+    start: log.session?.start || null,
+    end: log.session?.end || null,
+    cardioCount: cardio.length,
+    cardioTypes: [...new Set(cardio.map((c) => c.type))].join(', '),
+    cardioMin,
     cardioKm: round1(cardio.reduce((a, c) => a + (+c.km || 0), 0)),
     steps: cardio.reduce((a, c) => a + (+c.steps || 0), 0),
+    kcal: cardio.reduce((a, c) => a + (+c.kcal || 0), 0),
+    activeMin: round1(wMin + cardioMin),
   };
 }
 
@@ -170,17 +212,14 @@ function toast(msg) {
   toastT = setTimeout(() => t.classList.add('hidden'), 2600);
 }
 
-function openModal(ctx) {
-  ui.modal = ctx;
-  renderModal();
-}
+function openModal(ctx) { ui.modal = ctx; renderModal(); }
 function closeModal() {
   ui.modal = null;
   $('#modal').classList.add('hidden');
   $('#modal').innerHTML = '';
 }
 
-/* ---------- rest timer ---------- */
+/* ---------- rest timer (started manually) ---------- */
 const timer = { end: 0, total: 0, iv: null };
 let audioCtx;
 
@@ -200,7 +239,6 @@ function beep() {
 }
 
 function startTimer(sec = S.settings.restSeconds) {
-  // unlock audio on a user gesture so the end beep can play
   try { audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)(); audioCtx.resume(); } catch (e) {}
   timer.total = sec;
   timer.end = Date.now() + sec * 1000;
@@ -242,44 +280,255 @@ function tickTimer() {
   }
 }
 
+/* ---------- live clocks (workout session + cardio stopwatch) ---------- */
+function updateClocks() {
+  const now = Date.now();
+  const w = S.active && S.logs[S.active.date]?.session;
+  document.querySelectorAll('[data-clock="workout"]').forEach((el) => { el.textContent = w ? fmtClock(now - w.start) : '0:00'; });
+  const c = S.activeCardio;
+  document.querySelectorAll('[data-clock="cardio"]').forEach((el) => { el.textContent = c ? fmtClock(now - c.start) : '0:00'; });
+}
+setInterval(updateClocks, 1000);
+
+function renderTopbar() {
+  const parts = [];
+  if (S.active) parts.push(`<button class="pill" data-action="goto-session">🏋️ <span data-clock="workout"></span></button>`);
+  if (S.activeCardio) parts.push(`<button class="pill cardio" data-action="goto-cardio">🏃 <span data-clock="cardio"></span></button>`);
+  $('#topbar-extra').innerHTML = parts.join('');
+}
+
+/* ---------- workout session ---------- */
+function startWorkout(date) {
+  if (S.active && S.active.date !== date) { toast('Finish the running workout first'); return; }
+  const log = ensureDay(date);
+  if (!log.exercises.length) { toast('Pick a workout or add exercises first'); ui.tab = 'workout'; ui.date = date; render(); return; }
+  if (!log.session || !log.session.start) log.session = { start: Date.now(), end: null };
+  else log.session.end = null; // continue an earlier session
+  S.active = { date, idx: S.active?.idx || firstUnfinished(log) };
+  ui.date = date;
+  ui.tab = 'workout';
+  save();
+  render();
+  window.scrollTo(0, 0);
+}
+
+function firstUnfinished(log) {
+  const i = log.exercises.findIndex((e) => !e.sets.length || e.sets.some((s) => !s.done));
+  return i < 0 ? 0 : i;
+}
+
+function finishWorkout(endTs) {
+  if (!S.active) return;
+  const date = S.active.date;
+  const log = ensureDay(date);
+  log.session.end = Math.max(log.session.start, endTs || Date.now());
+  S.active = null;
+  save();
+  ui.tab = 'workout';
+  ui.date = date;
+  render();
+  openModal({ type: 'summary', date });
+}
+
+function lastSetTime(log) {
+  return Math.max(0, ...log.exercises.flatMap((e) => e.sets.map((s) => s.t || 0)));
+}
+
+function newPRs(date) {
+  const log = S.logs[date];
+  if (!log) return [];
+  const out = [];
+  log.exercises.forEach((e) => {
+    const prev = prFor(e.exId, date);
+    if (!prev) return;
+    const best = e.sets.filter(setCounts).reduce((b, s) => {
+      const sc = e1rm(+s.w || 0, +s.r || 0);
+      return sc > b.e1rm ? { w: +s.w || 0, r: +s.r || 0, e1rm: sc } : b;
+    }, { e1rm: 0 });
+    if (best.e1rm > prev.e1rm) out.push({ name: ex(e.exId).name, ...best });
+  });
+  return out;
+}
+
+/* ---------- cardio stopwatch ---------- */
+function startCardio(type) {
+  if (S.activeCardio) { toast('A cardio session is already running'); return; }
+  S.activeCardio = { date: todayStr(), type, start: Date.now() };
+  ui.date = S.activeCardio.date;
+  save();
+  render();
+}
+
 /* ---------- render: shell ---------- */
 function render() {
   document.querySelectorAll('.bottomnav button').forEach((b) => b.classList.toggle('active', b.dataset.tab === ui.tab));
-  const views = { today: viewToday, plan: viewPlan, progress: viewProgress, body: viewBody, more: viewMore };
+  const views = { home: viewHome, workout: viewWorkout, cardio: viewCardio, progress: viewProgress, more: viewMore };
   $('#main').innerHTML = views[ui.tab]();
+  renderTopbar();
+  updateClocks();
   if (ui.modal) renderModal();
 }
 
-/* ---------- view: today ---------- */
-function viewToday() {
+function dateBar() {
+  const date = ui.date;
+  const isToday = date === todayStr();
+  return `
+  <section class="datebar">
+    <button class="icon" data-action="day-prev" aria-label="Previous day">‹</button>
+    <div class="datebox">
+      <input type="date" value="${date}" data-action="date-pick">
+      <div class="datelabel">${isToday ? 'Today · ' : ''}${WEEKDAYS[weekdayOf(date)]}</div>
+    </div>
+    <button class="icon" data-action="day-next" aria-label="Next day">›</button>
+    ${isToday ? '' : '<button class="chip" data-action="day-today">Today</button>'}
+  </section>`;
+}
+
+/* ---------- view: home ---------- */
+function viewHome() {
+  const today = todayStr();
+  const log = getDay(today);
+  const { primary, secondary } = musclesFor(log.exercises.map((e) => e.exId));
+  const sum = daySummary(log);
+  const hour = new Date().getHours();
+  const hello = hour < 12 ? 'Good morning' : hour < 17 ? 'Good afternoon' : 'Good evening';
+
+  // workout status
+  let action;
+  if (S.active && S.active.date === today) {
+    action = `<button class="btn big" data-action="goto-session">▶ Resume workout · <span data-clock="workout"></span></button>`;
+  } else if (log.session?.end) {
+    action = `<div class="done-banner">✓ Completed · ${sum.workoutMin} min · ${setsTxt(sum.sets)} · ${fmtNum(sum.volume)} kg</div>
+      <div class="row gap"><button class="btn ghost grow" data-action="goto-workout" data-date="${today}">View workout</button>
+      <button class="btn ghost grow" data-action="start-workout" data-date="${today}">Continue session</button></div>`;
+  } else if (log.exercises.length) {
+    action = `<button class="btn big" data-action="start-workout" data-date="${today}">▶ Start workout</button>`;
+  } else {
+    action = `<p class="muted">Rest day 😴 Recover well — or choose a workout above to train anyway.</p>`;
+  }
+
+  const exList = log.exercises.slice(0, 8).map((e) => {
+    const done = e.sets.length && e.sets.every((s) => s.done);
+    return `<li class="${done ? 'ok' : ''}">${done ? '✓ ' : ''}${esc(ex(e.exId).name)} <span class="muted small">${e.target ? `${e.target.sets}×${e.target.reps}` : `${e.sets.length} sets`}</span></li>`;
+  }).join('');
+
+  // week strip (Mon..Sun of this week)
+  const wd = weekdayOf(today);
+  const monday = addDays(today, -((wd + 6) % 7));
+  const week = Array.from({ length: 7 }, (_, i) => addDays(monday, i));
+  const strip = week.map((d) => {
+    const L = S.logs[d];
+    const pid = plannedPresetId(d);
+    const done = strengthDone(L);
+    const cardio = (L?.cardio || []).length > 0;
+    const label = pid ? presetName(pid).split(/[ +]/)[0] : 'Rest';
+    return `<button class="wday ${d === today ? 'now' : ''} ${done ? 'done' : ''}" data-action="goto-workout" data-date="${d}">
+      <span class="wd">${WEEKDAYS[weekdayOf(d)].slice(0, 3)}</span>
+      <span class="wmark">${done ? '✓' : d < today && pid ? '·' : ''}</span>
+      <span class="wlabel">${esc(label)}</span>
+      ${cardio ? '<span class="wcardio">🏃</span>' : ''}
+    </button>`;
+  }).join('');
+
+  const weekLogs = week.filter((d) => S.logs[d] && d <= today).map((d) => daySummary(S.logs[d]));
+  const wk = weekLogs.reduce((a, s) => ({
+    workouts: a.workouts + (s.sets ? 1 : 0), vol: a.vol + s.volume, cmin: a.cmin + s.cardioMin, steps: a.steps + s.steps, active: a.active + s.activeMin,
+  }), { workouts: 0, vol: 0, cmin: 0, steps: 0, active: 0 });
+
+  const bwDates = Object.keys(S.bodyweight).sort();
+  const lastBw = bwDates.length ? S.bodyweight[bwDates[bwDates.length - 1]] : null;
+
+  return `
+  <section class="hero">
+    <div class="muted small">${longDate(today)}</div>
+    <h2>${hello} 💪</h2>
+  </section>
+
+  <section class="card today-card">
+    <div class="row between wrap">
+      <div>
+        <div class="muted small">Today's workout</div>
+        <h2 class="wname">${esc(presetName(log.presetId))}</h2>
+      </div>
+      ${S.active?.date === today ? '' : `<select data-action="day-preset" data-date="${today}" aria-label="Change today's workout">${presetOptions(log.presetId)}</select>`}
+    </div>
+    ${log.exercises.length ? `<div class="map-wrap">
+      ${ANATOMY.svg(primary, secondary)}
+      <div class="map-side">
+        <div class="legend"><span class="key hit"><i></i>Target</span><span class="key sec"><i></i>Assisting</span></div>
+        <div class="chips">${primary.map((m) => `<span class="tag hit">${MUSCLES[m]}</span>`).join('')}</div>
+        <ol class="exlist">${exList}</ol>
+      </div>
+    </div>` : ''}
+    ${action}
+  </section>
+
+  <section class="card">
+    <div class="row between">
+      <div><div class="muted small">Today's cardio</div>
+      <div><b>${sum.cardioMin}</b> min · <b>${sum.cardioKm}</b> km · <b>${sum.steps.toLocaleString()}</b> steps</div></div>
+      ${S.activeCardio ? `<button class="btn" data-action="goto-cardio">🏃 <span data-clock="cardio"></span></button>`
+        : `<button class="btn ghost" data-action="goto-cardio">🏃 Cardio</button>`}
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="row between"><h3>This week</h3><span class="muted small">${wk.workouts} workout${wk.workouts === 1 ? '' : 's'}</span></div>
+    <div class="weekstrip">${strip}</div>
+    <div class="stats">
+      <div><b>${fmtNum(round1(wk.vol))}</b><span>kg lifted</span></div>
+      <div><b>${round1(wk.active)}</b><span>active min</span></div>
+      <div><b>${round1(wk.cmin)}</b><span>cardio min</span></div>
+      <div><b>${wk.steps.toLocaleString()}</b><span>steps</span></div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="row between wrap gap">
+      <div><div class="muted small">Body weight</div><b>${lastBw ? lastBw + ' kg' : '—'}</b> ${S.bodyweight[today] ? '<span class="muted small">(logged today)</span>' : ''}</div>
+      <form class="row gap-s" data-action="bw-add">
+        <input type="hidden" name="date" value="${today}">
+        <input type="number" name="kg" inputmode="decimal" step="0.1" min="20" max="400" placeholder="kg" value="${S.bodyweight[today] ?? ''}" required class="kg-input">
+        <button class="btn" type="submit">Save</button>
+      </form>
+    </div>
+  </section>
+
+  <div class="quick">
+    <button class="btn ghost" data-action="goto-more" data-sub="plan">🗓️ Plan &amp; presets</button>
+    <button class="btn ghost" data-action="goto-more" data-sub="export">📤 Export Excel</button>
+  </div>`;
+}
+
+/* ---------- view: workout ---------- */
+function viewWorkout() {
+  if (S.active && S.active.date === ui.date) return viewSession(ui.date, ensureDay(ui.date));
   const date = ui.date;
   const log = getDay(date);
-  const presetOptions = [`<option value="">Rest Day</option>`]
-    .concat(Object.values(S.presets).map((p) => `<option value="${esc(p.id)}" ${p.id === log.presetId ? 'selected' : ''}>${esc(p.name)}</option>`))
-    .join('');
   const scheduled = S.schedule[weekdayOf(date)];
   const isToday = date === todayStr();
   const { primary, secondary } = musclesFor(log.exercises.map((e) => e.exId));
   const sum = daySummary(log);
 
-  const exCards = log.exercises.map((e, i) => exerciseCard(e, i, date)).join('');
+  let banner = '';
+  if (S.active) {
+    banner = `<button class="btn big" data-action="goto-session">▶ Workout in progress (${prettyDate(S.active.date)}) · <span data-clock="workout"></span></button>`;
+  } else if (log.session?.end) {
+    banner = `<div class="done-banner">✓ Session ${fmtTime(log.session.start)}–${fmtTime(log.session.end)} · ${sum.workoutMin} min · ${setsTxt(sum.sets)} · ${fmtNum(sum.volume)} kg</div>
+      ${isToday ? `<button class="btn ghost" data-action="start-workout" data-date="${date}">Continue session</button>` : ''}`;
+  } else if (isToday && log.exercises.length) {
+    banner = `<button class="btn big" data-action="start-workout" data-date="${date}">▶ Start workout</button>`;
+  } else if (!isToday && log.exercises.length) {
+    banner = `<p class="muted small">Not today — you can still fill in sets here manually.</p>`;
+  }
 
   return `
-  <section class="datebar">
-    <button class="icon" data-action="day-prev" aria-label="Previous day">‹</button>
-    <div class="datebox">
-      <input type="date" id="date-input" value="${date}" data-action="date-pick">
-      <div class="datelabel">${isToday ? 'Today · ' : ''}${WEEKDAYS[weekdayOf(date)]}</div>
-    </div>
-    <button class="icon" data-action="day-next" aria-label="Next day">›</button>
-    ${isToday ? '' : '<button class="chip" data-action="day-today">Today</button>'}
-  </section>
-
+  ${dateBar()}
   <section class="card">
     <div class="row between wrap">
       <label class="field grow">
         <span>Workout</span>
-        <select data-action="day-preset">${presetOptions}</select>
+        <select data-action="day-preset" data-date="${date}">${presetOptions(log.presetId)}</select>
       </label>
       ${log.presetId !== scheduled && (scheduled || log.presetId) ? `<div class="muted small">Scheduled: ${esc(presetName(scheduled))}</div>` : ''}
     </div>
@@ -288,20 +537,19 @@ function viewToday() {
       <div class="map-side">
         <div class="legend"><span class="key hit"><i></i>Target</span><span class="key sec"><i></i>Assisting</span></div>
         <div class="chips">${primary.map((m) => `<span class="tag hit">${MUSCLES[m]}</span>`).join('')}${secondary.map((m) => `<span class="tag sec">${MUSCLES[m]}</span>`).join('')}</div>
-        ${!log.exercises.length ? `<p class="muted">${log.presetId ? 'No exercises yet.' : 'Rest day 😴 — log cardio/steps below, or pick a workout above.'}</p>` : ''}
+        ${!log.exercises.length ? `<p class="muted">${log.presetId ? 'No exercises yet.' : 'Rest day 😴 — pick a workout above to train anyway.'}</p>` : ''}
         <div class="stats" id="day-summary">${summaryHtml(sum)}</div>
       </div>
     </div>
+    ${banner}
   </section>
 
-  ${exCards}
+  ${log.exercises.map((e, i) => exerciseCard(e, i, date)).join('')}
 
-  <div class="row gap">
-    <button class="btn" data-action="open-add-ex" data-ctx="day">＋ Add exercise</button>
-    <button class="btn ghost" data-action="timer-start">⏱ Rest timer (${S.settings.restSeconds}s)</button>
+  <div class="row gap wrap">
+    <button class="btn ghost" data-action="open-add-ex" data-ctx="day">＋ Add exercise</button>
+    <button class="btn ghost" data-action="goto-cardio">🏃 Cardio for this day</button>
   </div>
-
-  ${cardioCard(log)}
 
   <section class="card">
     <h3>Notes</h3>
@@ -309,15 +557,54 @@ function viewToday() {
   </section>`;
 }
 
+function viewSession(date, log) {
+  const n = log.exercises.length;
+  const idx = Math.max(0, Math.min(S.active.idx || 0, n - 1));
+  S.active.idx = idx;
+  const allDone = (x) => x.sets.length > 0 && x.sets.every((s) => s.done);
+  const totalSets = log.exercises.reduce((a, x) => a + x.sets.length, 0);
+  const doneSets = log.exercises.reduce((a, x) => a + x.sets.filter((s) => s.done).length, 0);
+  const pct = totalSets ? Math.round((doneSets / totalSets) * 100) : 0;
+  const chips = log.exercises.map((x, k) =>
+    `<button class="chip ${k === idx ? 'on' : ''} ${allDone(x) ? 'ok' : ''}" data-action="sess-go" data-i="${k}">${allDone(x) ? '✓' : k + 1} ${esc(ex(x.exId).name)}</button>`).join('');
+  const cur = log.exercises[idx];
+  const curDone = cur && allDone(cur);
+
+  return `
+  <section class="card session-head">
+    <div class="row between">
+      <div>
+        <div class="muted small">${esc(presetName(log.presetId))} · started ${fmtTime(log.session.start)}</div>
+        <div class="clock" data-clock="workout">0:00</div>
+      </div>
+      <button class="btn good" data-action="finish-open">Finish</button>
+    </div>
+    <div class="progress"><i style="width:${pct}%"></i></div>
+    <div class="muted small">${n ? `Exercise ${idx + 1} of ${n}` : 'No exercises'} · ${doneSets}/${totalSets} sets done</div>
+    <div class="chips scroll" id="sess-chips">${chips}</div>
+  </section>
+
+  ${cur ? exerciseCard(cur, idx, date, { session: true }) : '<div class="empty">Add an exercise to continue.</div>'}
+
+  <button class="btn big rest ${curDone ? '' : 'pulse-soft'}" data-action="timer-start">⏱ Start rest · ${S.settings.restSeconds}s</button>
+  <div class="row gap sessnav">
+    <button class="btn ghost grow" data-action="sess-prev" ${idx === 0 ? 'disabled' : ''}>‹ Previous</button>
+    ${idx < n - 1
+      ? `<button class="btn grow ${curDone ? 'glow' : ''}" data-action="sess-next">Next: ${esc(ex(log.exercises[idx + 1].exId).name)} ›</button>`
+      : `<button class="btn good grow" data-action="finish-open">Finish workout ✓</button>`}
+  </div>
+  <button class="btn small ghost" data-action="open-add-ex" data-ctx="day">＋ Add exercise to this session</button>`;
+}
+
 function summaryHtml(sum) {
   return `
     <div><b>${sum.sets}</b><span>sets</span></div>
     <div><b>${fmtNum(sum.volume)}</b><span>kg volume</span></div>
-    <div><b>${sum.cardioMin}</b><span>cardio min</span></div>
-    <div><b>${sum.steps.toLocaleString()}</b><span>steps</span></div>`;
+    <div><b>${sum.workoutMin || '—'}</b><span>workout min</span></div>
+    <div><b>${sum.cardioMin}</b><span>cardio min</span></div>`;
 }
 
-function exerciseCard(e, i, date) {
+function exerciseCard(e, i, date, opts = {}) {
   const info = ex(e.exId);
   const last = lastSession(e.exId, date);
   const isSec = info.unit === 'sec';
@@ -339,18 +626,19 @@ function exerciseCard(e, i, date) {
   }).join('');
 
   return `
-  <section class="card excard">
-    <div class="row between">
-      <div>
+  <section class="card excard ${opts.session ? 'focus' : ''}">
+    <div class="row between top">
+      <div class="grow">
         <h3 class="exname">${esc(info.name)}</h3>
         <div class="muted small">${EQUIPMENT[info.equipment] || ''} · ${esc(musclesText(info))}${e.target ? ` · target ${e.target.sets}×${e.target.reps}${isSec ? 's' : ''}` : ''}</div>
         ${best ? `<div class="pr small">🏆 PR ${best.w}kg × ${best.r}${isSec ? 's' : ''} · e1RM ${best.e1rm}kg</div>` : ''}
+        <div class="row gap-s actions">
+          ${opts.session ? '' : `<button class="icon" data-action="ex-up" data-i="${i}" title="Move up" aria-label="Move up">↑</button>`}
+          <button class="icon" data-action="swap-ex" data-ctx="day" data-i="${i}" title="Swap (machine busy?)" aria-label="Swap exercise">⇄</button>
+          <button class="icon" data-action="ex-del" data-i="${i}" title="Remove" aria-label="Remove exercise">🗑</button>
+        </div>
       </div>
-      <div class="row gap-s">
-        <button class="icon" data-action="ex-up" data-i="${i}" title="Move up" aria-label="Move up">↑</button>
-        <button class="icon" data-action="swap-ex" data-ctx="day" data-i="${i}" title="Swap (machine busy?)" aria-label="Swap exercise">⇄</button>
-        <button class="icon" data-action="ex-del" data-i="${i}" title="Remove" aria-label="Remove exercise">🗑</button>
-      </div>
+      ${opts.session ? `<div class="mini-map">${ANATOMY.svg(info.primary, info.secondary)}</div>` : ''}
     </div>
     <table class="sets">
       <thead><tr><th>Set</th><th>Last time</th><th>kg</th><th>${isSec ? 'Sec' : 'Reps'}</th><th></th><th></th></tr></thead>
@@ -360,24 +648,101 @@ function exerciseCard(e, i, date) {
   </section>`;
 }
 
-function cardioCard(log) {
-  const list = (log.cardio || []).map((c, k) => `
+/* ---------- view: cardio ---------- */
+function viewCardio() {
+  const date = ui.date;
+  const log = getDay(date);
+  const isToday = date === todayStr();
+  const sum = daySummary(log);
+  const typeOpts = (sel) => CARDIO_TYPES.map((t) => `<option ${t === sel ? 'selected' : ''}>${t}</option>`).join('');
+
+  let live;
+  if (S.activeCardio) {
+    const c = S.activeCardio;
+    live = `
+    <section class="card live">
+      <div class="muted small">${esc(c.type)} · started ${fmtTime(c.start)}${c.date !== date ? ` (${prettyDate(c.date)})` : ''}</div>
+      <div class="clock big" data-clock="cardio">0:00</div>
+      <div class="row gap">
+        <button class="btn good grow" data-action="cardio-stop">■ Stop &amp; save</button>
+        <button class="btn ghost" data-action="cardio-discard">Discard</button>
+      </div>
+    </section>`;
+  } else if (isToday) {
+    live = `
+    <section class="card live">
+      <h3>Start a cardio session</h3>
+      <div class="row gap wrap">
+        <select id="cardio-type" class="grow">${typeOpts(S.settings.lastCardio || 'Treadmill')}</select>
+        <button class="btn" data-action="cardio-start">▶ Start</button>
+      </div>
+      <p class="muted small">Times it live. When you stop, add km, steps and calories from the machine or your phone.</p>
+    </section>`;
+  } else live = '';
+
+  // link to same-day strength workout
+  const ls = daySummary(log);
+  const link = strengthDone(log)
+    ? `<div class="linkbox">🏋️ <b>${esc(presetName(log.presetId))}</b>${ls.start ? ` · ${fmtTime(ls.start)}${ls.end ? '–' + fmtTime(ls.end) : ''}` : ''}${ls.workoutMin ? ` · ${ls.workoutMin} min` : ''} · ${setsTxt(ls.sets)} · ${fmtNum(ls.volume)} kg
+        <div class="muted small">Total active time this day: <b>${ls.activeMin} min</b> (workout + cardio)</div></div>`
+    : `<div class="linkbox muted">No strength workout logged on this day.</div>`;
+
+  const rows = (log.cardio || []).map((c, k) => `
     <tr>
-      <td>${esc(c.type)}</td><td>${c.min || '—'}</td><td>${c.km || '—'}</td><td>${c.steps ? (+c.steps).toLocaleString() : '—'}</td><td>${c.kcal || '—'}</td>
+      <td>${c.start ? fmtTime(c.start) : '—'}</td><td>${esc(c.type)}</td><td>${c.min || '—'}</td><td>${c.km || '—'}</td>
+      <td>${c.steps ? (+c.steps).toLocaleString() : '—'}</td><td>${c.kcal || '—'}</td>
       <td><button class="icon small" data-action="cardio-del" data-k="${k}" aria-label="Delete">✕</button></td>
     </tr>`).join('');
+
+  // 30-day stats + charts
+  const today = todayStr();
+  const moStart = addDays(today, -29);
+  const c30 = Object.keys(S.logs).filter((d) => d >= moStart && d <= today).map((d) => daySummary(S.logs[d]))
+    .reduce((a, s) => ({ n: a.n + s.cardioCount, min: a.min + s.cardioMin, km: a.km + s.cardioKm, steps: a.steps + s.steps }), { n: 0, min: 0, km: 0, steps: 0 });
+  const last14 = Array.from({ length: 14 }, (_, i) => addDays(today, i - 13));
+  const stepPts = last14.map((d) => ({ x: d, y: S.logs[d] ? daySummary(S.logs[d]).steps : 0 }));
+  const minPts = last14.map((d) => ({ x: d, y: S.logs[d] ? daySummary(S.logs[d]).cardioMin : 0 }));
+
   return `
+  ${dateBar()}
+  ${live}
   <section class="card">
-    <h3>🏃 Cardio &amp; steps</h3>
-    ${list ? `<table class="sets cardio"><thead><tr><th>Type</th><th>Min</th><th>km</th><th>Steps</th><th>kcal</th><th></th></tr></thead><tbody>${list}</tbody></table>` : ''}
+    <h3>${isToday ? 'Today' : prettyDate(date)}</h3>
+    ${link}
+    <div class="stats">
+      <div><b>${sum.cardioMin}</b><span>cardio min</span></div>
+      <div><b>${sum.cardioKm}</b><span>km</span></div>
+      <div><b>${sum.steps.toLocaleString()}</b><span>steps</span></div>
+      <div><b>${sum.kcal || 0}</b><span>kcal</span></div>
+    </div>
+    ${rows ? `<div class="tablewrap"><table class="sets cardio"><thead><tr><th>Start</th><th>Type</th><th>Min</th><th>km</th><th>Steps</th><th>kcal</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>` : '<p class="muted small">No cardio logged on this day yet.</p>'}
+  </section>
+
+  <section class="card">
+    <h3>＋ Log cardio manually</h3>
     <form class="cardio-form" data-action="cardio-add">
-      <select name="type">${CARDIO_TYPES.map((t) => `<option>${t}</option>`).join('')}</select>
-      <input name="min" type="number" inputmode="decimal" step="any" min="0" placeholder="Time (min)">
-      <input name="km" type="number" inputmode="decimal" step="any" min="0" placeholder="Distance (km)">
-      <input name="steps" type="number" inputmode="numeric" step="1" min="0" placeholder="Steps">
-      <input name="kcal" type="number" inputmode="numeric" step="1" min="0" placeholder="kcal (opt.)">
+      <select name="type">${typeOpts(S.settings.lastCardio || 'Treadmill')}</select>
+      <label class="field"><span>Start time</span><input name="time" type="time"></label>
+      <label class="field"><span>Minutes</span><input name="min" type="number" inputmode="decimal" step="any" min="0" placeholder="30"></label>
+      <label class="field"><span>Distance (km)</span><input name="km" type="number" inputmode="decimal" step="any" min="0" placeholder="3.5"></label>
+      <label class="field"><span>Steps</span><input name="steps" type="number" inputmode="numeric" step="1" min="0" placeholder="5000"></label>
+      <label class="field"><span>kcal</span><input name="kcal" type="number" inputmode="numeric" step="1" min="0" placeholder="opt."></label>
       <button class="btn" type="submit">Add</button>
     </form>
+  </section>
+
+  <section class="card">
+    <h3>Last 30 days</h3>
+    <div class="stats">
+      <div><b>${c30.n}</b><span>sessions</span></div>
+      <div><b>${round1(c30.min)}</b><span>minutes</span></div>
+      <div><b>${round1(c30.km)}</b><span>km</span></div>
+      <div><b>${c30.steps.toLocaleString()}</b><span>steps</span></div>
+    </div>
+    <div class="muted small">Steps — last 14 days</div>
+    ${CHARTS.bars(stepPts)}
+    <div class="muted small">Cardio minutes — last 14 days</div>
+    ${CHARTS.bars(minPts, { unit: ' min' })}
   </section>`;
 }
 
@@ -417,17 +782,106 @@ function allPRs(from = '0000-00-00', to = '9999-12-31') {
   return Object.values(map).map((m) => ({ ...m, sessions: m.sessions.size })).sort((a, b) => ex(a.exId).name.localeCompare(ex(b.exId).name));
 }
 
-/* ---------- view: plan ---------- */
+/* ---------- view: progress ---------- */
+function viewProgress() {
+  const prs = allPRs();
+  const withData = prs.map((p) => p.exId);
+  if (!ui.progressEx || !withData.includes(ui.progressEx)) ui.progressEx = withData[0] || null;
+
+  const since = ui.progressRange ? addDays(todayStr(), -ui.progressRange + 1) : '0000-00-00';
+  const dates = Object.keys(S.logs).sort();
+  const sessions = dates.filter((d) => strengthDone(S.logs[d]));
+
+  const wkStart = addDays(todayStr(), -6), moStart = addDays(todayStr(), -29);
+  const wk = sessions.filter((d) => d >= wkStart).length;
+  const mo = sessions.filter((d) => d >= moStart).length;
+  const moSums = dates.filter((d) => d >= moStart).map((d) => daySummary(S.logs[d]));
+  const moVol = moSums.reduce((a, s) => a + s.volume, 0);
+  const timed = moSums.filter((s) => s.workoutMin);
+  const avgMin = timed.length ? Math.round(timed.reduce((a, s) => a + s.workoutMin, 0) / timed.length) : '—';
+
+  let exChart = '<div class="empty">Log some sets to see your progress graph.</div>';
+  let exPR = '';
+  if (ui.progressEx) {
+    const isSec = ex(ui.progressEx).unit === 'sec';
+    const top = [], est = [];
+    dates.filter((d) => d >= since).forEach((d) => {
+      const e = S.logs[d].exercises.filter((x) => x.exId === ui.progressEx).flatMap((x) => x.sets.filter(setCounts));
+      if (!e.length) return;
+      if (isSec) { top.push({ x: d, y: Math.max(...e.map((s) => +s.r || 0)) }); return; }
+      top.push({ x: d, y: Math.max(...e.map((s) => +s.w || 0)) });
+      est.push({ x: d, y: Math.max(...e.map((s) => e1rm(+s.w || 0, +s.r || 0))) });
+    });
+    exChart = isSec
+      ? CHARTS.line([{ name: 'Longest hold (s)', cls: 's1', points: top }], { unit: 's' })
+      : CHARTS.line([{ name: 'Heaviest set (kg)', cls: 's1', points: top }, { name: 'Est. 1RM (kg)', cls: 's2', points: est }], { unit: 'kg' });
+    const p = prs.find((x) => x.exId === ui.progressEx);
+    exPR = `<div class="stats">
+      <div><b>${p.maxW}kg</b><span>heaviest × ${p.maxWReps}</span></div>
+      <div><b>${p.bestE1}kg</b><span>best est. 1RM</span></div>
+      <div><b>${p.maxReps}</b><span>most ${isSec ? 'sec' : 'reps'}</span></div>
+      <div><b>${p.sessions}</b><span>sessions</span></div>
+    </div>`;
+  }
+
+  const recent = [...dates].reverse().filter((d) => dayHasData(S.logs[d])).slice(0, 15).map((d) => {
+    const s = daySummary(S.logs[d]);
+    const bits = [];
+    if (s.sets) bits.push(`${setsTxt(s.sets)} · ${fmtNum(s.volume)} kg`);
+    if (s.workoutMin) bits.push(`⏱ ${s.workoutMin} min`);
+    if (s.cardioMin || s.steps) bits.push(`🏃 ${s.cardioMin} min${s.steps ? ` · ${s.steps.toLocaleString()} steps` : ''}`);
+    return `<button class="hist" data-action="goto-workout" data-date="${d}">
+      <span><b>${prettyDate(d)}</b><br><span class="muted small">${esc(presetName(S.logs[d].presetId))}</span></span>
+      <span class="muted small">${bits.join('<br>')}</span>
+    </button>`;
+  }).join('');
+
+  const prRows = prs.map((p) => `<tr><td>${esc(ex(p.exId).name)}</td><td>${p.maxW}×${p.maxWReps}</td><td>${p.bestE1 || '—'}</td><td class="muted">${p.maxWDate}</td></tr>`).join('');
+
+  return `
+  <section class="card">
+    <div class="stats">
+      <div><b>${wk}</b><span>workouts (7d)</span></div>
+      <div><b>${mo}</b><span>workouts (30d)</span></div>
+      <div><b>${fmtNum(round1(moVol))}</b><span>kg lifted (30d)</span></div>
+      <div><b>${avgMin}</b><span>avg workout min</span></div>
+    </div>
+  </section>
+  <section class="card">
+    <h3>Exercise progress</h3>
+    <div class="row gap wrap">
+      <select data-action="progress-ex" class="grow">${withData.map((id) => `<option value="${id}" ${id === ui.progressEx ? 'selected' : ''}>${esc(ex(id).name)}</option>`).join('') || '<option>No data yet</option>'}</select>
+      <select data-action="progress-range">${[[30, '30 days'], [90, '90 days'], [365, '1 year'], [0, 'All time']].map(([v, l]) => `<option value="${v}" ${v === ui.progressRange ? 'selected' : ''}>${l}</option>`).join('')}</select>
+    </div>
+    ${exChart}
+    ${exPR}
+  </section>
+  <section class="card">
+    <h3>🏆 Personal records</h3>
+    ${prRows ? `<div class="tablewrap"><table class="sets pr-table"><thead><tr><th>Exercise</th><th>Heaviest</th><th>e1RM</th><th>Date</th></tr></thead><tbody>${prRows}</tbody></table></div>` : '<div class="empty">No records yet.</div>'}
+  </section>
+  <section class="card">
+    <h3>History</h3>
+    <div class="histlist">${recent || '<div class="empty">No workouts logged yet.</div>'}</div>
+  </section>`;
+}
+
+/* ---------- view: more (plan / body / export / settings) ---------- */
+function viewMore() {
+  const tabs = [['plan', '🗓️ Plan'], ['body', '⚖️ Body'], ['export', '📤 Export'], ['settings', '⚙️ Settings']];
+  const seg = `<div class="seg">${tabs.map(([k, l]) => `<button class="${ui.moreTab === k ? 'on' : ''}" data-action="more-tab" data-sub="${k}">${l}</button>`).join('')}</div>`;
+  const body = { plan: viewPlan, body: viewBody, export: viewExport, settings: viewSettings }[ui.moreTab]();
+  return seg + body;
+}
+
 function viewPlan() {
   if (ui.editPreset && S.presets[ui.editPreset]) return viewPresetEditor(S.presets[ui.editPreset]);
   ui.editPreset = null;
-  const presetOpts = (sel) => [`<option value="">Rest Day</option>`]
-    .concat(Object.values(S.presets).map((p) => `<option value="${esc(p.id)}" ${p.id === sel ? 'selected' : ''}>${esc(p.name)}</option>`)).join('');
   const order = [1, 2, 3, 4, 5, 6, 0];
   const week = order.map((d) => `
     <div class="weekrow ${d === new Date().getDay() ? 'now' : ''}">
       <span class="wd">${WEEKDAYS[d].slice(0, 3)}</span>
-      <select data-action="schedule-set" data-d="${d}">${presetOpts(S.schedule[d])}</select>
+      <select data-action="schedule-set" data-d="${d}">${presetOptions(S.schedule[d])}</select>
     </div>`).join('');
 
   const presets = Object.values(S.presets).map((p) => {
@@ -450,7 +904,7 @@ function viewPlan() {
   return `
   <section class="card">
     <h3>Weekly schedule</h3>
-    <p class="muted small">Each day loads its workout automatically on the Today tab.</p>
+    <p class="muted small">Each day's workout loads automatically on Home and in Workout.</p>
     <div class="week">${week}</div>
   </section>
   <section class="card">
@@ -494,109 +948,12 @@ function viewPresetEditor(p) {
     <div class="map-wrap compact">${ANATOMY.svg(primary, secondary)}</div>
   </section>
   <section class="card">
-    <h3>Exercises</h3>
+    <h3>Exercises (in order)</h3>
     <div class="pitems">${items || '<p class="muted">Add exercises below.</p>'}</div>
     <button class="btn" data-action="open-add-ex" data-ctx="preset">＋ Add exercise</button>
   </section>`;
 }
 
-/* ---------- view: progress ---------- */
-function viewProgress() {
-  const prs = allPRs();
-  const withData = prs.map((p) => p.exId);
-  if (!ui.progressEx || !withData.includes(ui.progressEx)) ui.progressEx = withData[0] || null;
-
-  const since = ui.progressRange ? addDays(todayStr(), -ui.progressRange + 1) : '0000-00-00';
-  const dates = Object.keys(S.logs).sort();
-  const sessions = dates.filter((d) => S.logs[d].exercises.some((e) => e.sets.some(setCounts)));
-
-  // weekly stats
-  const wkStart = addDays(todayStr(), -6), moStart = addDays(todayStr(), -29);
-  const wk = sessions.filter((d) => d >= wkStart).length;
-  const mo = sessions.filter((d) => d >= moStart).length;
-  const moVol = dates.filter((d) => d >= moStart).reduce((a, d) => a + daySummary(S.logs[d]).volume, 0);
-
-  let exChart = '<div class="empty">Log some sets to see your progress graph.</div>';
-  let exPR = '';
-  if (ui.progressEx) {
-    const isSec = ex(ui.progressEx).unit === 'sec';
-    const top = [], est = [];
-    dates.filter((d) => d >= since).forEach((d) => {
-      const e = S.logs[d].exercises.filter((x) => x.exId === ui.progressEx).flatMap((x) => x.sets.filter(setCounts));
-      if (!e.length) return;
-      if (isSec) { top.push({ x: d, y: Math.max(...e.map((s) => +s.r || 0)) }); return; }
-      top.push({ x: d, y: Math.max(...e.map((s) => +s.w || 0)) });
-      est.push({ x: d, y: Math.max(...e.map((s) => e1rm(+s.w || 0, +s.r || 0))) });
-    });
-    exChart = isSec
-      ? CHARTS.line([{ name: 'Longest hold (s)', cls: 's1', points: top }], { unit: 's' })
-      : CHARTS.line([{ name: 'Heaviest set (kg)', cls: 's1', points: top }, { name: 'Est. 1RM (kg)', cls: 's2', points: est }], { unit: 'kg' });
-    const p = prs.find((x) => x.exId === ui.progressEx);
-    exPR = `<div class="stats">
-      <div><b>${p.maxW}kg</b><span>heaviest × ${p.maxWReps}</span></div>
-      <div><b>${p.bestE1}kg</b><span>best est. 1RM</span></div>
-      <div><b>${p.maxReps}</b><span>most ${isSec ? 'sec' : 'reps'}</span></div>
-      <div><b>${p.sessions}</b><span>sessions</span></div>
-    </div>`;
-  }
-
-  // steps (last 14 days)
-  const stepPts = Array.from({ length: 14 }, (_, i) => {
-    const d = addDays(todayStr(), i - 13);
-    return { x: d, y: S.logs[d] ? daySummary(S.logs[d]).steps : 0 };
-  });
-  const cardio30 = dates.filter((d) => d >= moStart).map((d) => daySummary(S.logs[d]));
-  const c30 = cardio30.reduce((a, s) => ({ min: a.min + s.cardioMin, km: a.km + s.cardioKm, steps: a.steps + s.steps }), { min: 0, km: 0, steps: 0 });
-
-  const recent = [...dates].reverse().filter((d) => dayHasData(S.logs[d])).slice(0, 12).map((d) => {
-    const s = daySummary(S.logs[d]);
-    return `<button class="hist" data-action="goto-day" data-date="${d}">
-      <span><b>${prettyDate(d)}</b><br><span class="muted small">${esc(presetName(S.logs[d].presetId))}</span></span>
-      <span class="muted small">${s.sets} sets · ${fmtNum(s.volume)} kg${s.cardioMin ? ` · ${s.cardioMin} min cardio` : ''}${s.steps ? ` · ${s.steps.toLocaleString()} steps` : ''}</span>
-    </button>`;
-  }).join('');
-
-  const prRows = prs.map((p) => `<tr><td>${esc(ex(p.exId).name)}</td><td>${p.maxW}×${p.maxWReps}</td><td>${p.bestE1 || '—'}</td><td class="muted">${p.maxWDate}</td></tr>`).join('');
-
-  return `
-  <section class="card">
-    <div class="stats">
-      <div><b>${wk}</b><span>workouts (7d)</span></div>
-      <div><b>${mo}</b><span>workouts (30d)</span></div>
-      <div><b>${fmtNum(round1(moVol))}</b><span>kg lifted (30d)</span></div>
-      <div><b>${sessions.length}</b><span>total sessions</span></div>
-    </div>
-  </section>
-  <section class="card">
-    <h3>Exercise progress</h3>
-    <div class="row gap wrap">
-      <select data-action="progress-ex" class="grow">${withData.map((id) => `<option value="${id}" ${id === ui.progressEx ? 'selected' : ''}>${esc(ex(id).name)}</option>`).join('') || '<option>No data yet</option>'}</select>
-      <select data-action="progress-range">${[[30, '30 days'], [90, '90 days'], [365, '1 year'], [0, 'All time']].map(([v, l]) => `<option value="${v}" ${v === ui.progressRange ? 'selected' : ''}>${l}</option>`).join('')}</select>
-    </div>
-    ${exChart}
-    ${exPR}
-  </section>
-  <section class="card">
-    <h3>🏃 Cardio (last 30 days)</h3>
-    <div class="stats">
-      <div><b>${round1(c30.min)}</b><span>minutes</span></div>
-      <div><b>${round1(c30.km)}</b><span>km</span></div>
-      <div><b>${c30.steps.toLocaleString()}</b><span>steps</span></div>
-    </div>
-    <div class="muted small">Steps — last 14 days</div>
-    ${CHARTS.bars(stepPts)}
-  </section>
-  <section class="card">
-    <h3>🏆 Personal records</h3>
-    ${prRows ? `<div class="tablewrap"><table class="sets pr-table"><thead><tr><th>Exercise</th><th>Heaviest</th><th>e1RM</th><th>Date</th></tr></thead><tbody>${prRows}</tbody></table></div>` : '<div class="empty">No records yet.</div>'}
-  </section>
-  <section class="card">
-    <h3>History</h3>
-    <div class="histlist">${recent || '<div class="empty">No workouts logged yet.</div>'}</div>
-  </section>`;
-}
-
-/* ---------- view: body weight ---------- */
 function viewBody() {
   const entries = Object.entries(S.bodyweight).sort((a, b) => (a[0] < b[0] ? -1 : 1));
   const pts = entries.map(([x, y]) => ({ x, y: +y }));
@@ -634,16 +991,15 @@ function viewBody() {
   </section>`;
 }
 
-/* ---------- view: export & settings ---------- */
 function rangeData(from, to) {
   const days = Object.keys(S.logs).filter((d) => d >= from && d <= to && dayHasData(S.logs[d])).sort();
   const bw = Object.keys(S.bodyweight).filter((d) => d >= from && d <= to).sort();
-  let sets = 0;
-  days.forEach((d) => { sets += daySummary(S.logs[d]).sets; });
-  return { days, bw, sets };
+  let sets = 0, cardio = 0;
+  days.forEach((d) => { const s = daySummary(S.logs[d]); sets += s.sets; cardio += s.cardioCount; });
+  return { days, bw, sets, cardio };
 }
 
-function viewMore() {
+function viewExport() {
   const r = rangeData(ui.exportFrom, ui.exportTo);
   const quick = [[7, 'Last 7 days'], [30, 'Last 30 days'], [90, 'Last 3 months'], [365, 'Last year'], [0, 'All time']];
   return `
@@ -654,22 +1010,24 @@ function viewMore() {
       <label class="field"><span>To</span><input type="date" value="${ui.exportTo}" data-action="exp-to"></label>
     </div>
     <div class="chips">${quick.map(([n, l]) => `<button class="chip" data-action="exp-quick" data-n="${n}">${l}</button>`).join('')}</div>
-    <p class="muted small">In range: <b>${r.days.length}</b> logged days · <b>${r.sets}</b> sets · <b>${r.bw.length}</b> body-weight entries</p>
+    <p class="muted small">In range: <b>${r.days.length}</b> logged days · <b>${r.sets}</b> sets · <b>${r.cardio}</b> cardio sessions · <b>${r.bw.length}</b> body-weight entries</p>
     <button class="btn big" data-action="export-xlsx">⬇ Export Excel (.xlsx)</button>
-    <p class="muted small">Sheets: Workout Log · Daily Summary · Cardio · Body Weight · PRs</p>
-  </section>
+    <p class="muted small">Sheets: <b>Daily Report</b> (workout + cardio combined per day) · Sessions (every workout &amp; cardio session with times) · Workout Log (every set) · Cardio · Body Weight · PRs</p>
+  </section>`;
+}
 
+function viewSettings() {
+  return `
   <section class="card">
     <h3>⚙️ Settings</h3>
-    <label class="field"><span>Default rest time (seconds)</span><input type="number" min="10" max="600" step="5" value="${S.settings.restSeconds}" data-action="set-rest"></label>
-    <label class="toggle"><input type="checkbox" data-action="set-flag" data-k="autoTimer" ${S.settings.autoTimer ? 'checked' : ''}> Start rest timer when I tick a set</label>
+    <label class="field"><span>Rest timer length (seconds)</span><input type="number" min="10" max="600" step="5" value="${S.settings.restSeconds}" data-action="set-rest"></label>
+    <label class="toggle"><input type="checkbox" data-action="set-flag" data-k="autoTimer" ${S.settings.autoTimer ? 'checked' : ''}> Also start rest timer automatically when I tick a set</label>
     <label class="toggle"><input type="checkbox" data-action="set-flag" data-k="sound" ${S.settings.sound ? 'checked' : ''}> Beep when rest is over</label>
     <label class="toggle"><input type="checkbox" data-action="set-flag" data-k="vibrate" ${S.settings.vibrate ? 'checked' : ''}> Vibrate when rest is over (phones)</label>
   </section>
-
   <section class="card">
     <h3>💾 Backup</h3>
-    <p class="muted small">Your data is stored only in this browser. Download a backup regularly, and use Restore to move data to another phone or PC.</p>
+    <p class="muted small">Your data is stored only on this device. Download a backup regularly, and use Restore to move data to another phone or PC.</p>
     <div class="row gap wrap">
       <button class="btn ghost" data-action="backup">Download backup (.json)</button>
       <label class="btn ghost filebtn">Restore backup<input type="file" accept="application/json,.json" data-action="restore" hidden></label>
@@ -687,29 +1045,49 @@ function exportExcel() {
   if (!days.length && !bw.length) { toast('Nothing logged in that date range.'); return; }
 
   const wd = (d) => WEEKDAYS[weekdayOf(d)];
-  const log = [['Date', 'Day', 'Workout', 'Exercise', 'Equipment', 'Target Muscles', 'Set', 'Weight (kg)', 'Reps / Sec', 'Volume (kg)', 'Est. 1RM (kg)', 'Completed']];
-  const summary = [['Date', 'Day', 'Workout', 'Exercises', 'Sets', 'Total Reps', 'Volume (kg)', 'Cardio (min)', 'Distance (km)', 'Steps', 'Body Weight (kg)', 'Notes']];
-  const cardio = [['Date', 'Day', 'Type', 'Duration (min)', 'Distance (km)', 'Steps', 'Calories (kcal)', 'Pace (min/km)']];
+  const report = [['Date', 'Day', 'Workout', 'Workout Start', 'Workout End', 'Workout (min)', 'Exercises', 'Sets', 'Total Reps', 'Volume (kg)',
+    'Cardio Sessions', 'Cardio Types', 'Cardio (min)', 'Distance (km)', 'Steps', 'Calories (kcal)', 'Total Active (min)', 'Body Weight (kg)', 'Notes']];
+  const sessions = [['Date', 'Day', 'Session', 'Name', 'Start', 'End', 'Duration (min)', 'Sets', 'Volume (kg)', 'Distance (km)', 'Steps', 'Calories (kcal)']];
+  const log = [['Date', 'Day', 'Workout', 'Exercise', 'Equipment', 'Target Muscles', 'Set', 'Weight (kg)', 'Reps / Sec', 'Volume (kg)', 'Est. 1RM (kg)', 'Completed', 'Time']];
+  const cardio = [['Date', 'Day', 'Start', 'End', 'Type', 'Duration (min)', 'Distance (km)', 'Steps', 'Calories (kcal)', 'Pace (min/km)', 'Same-day Workout']];
 
   days.forEach((d) => {
     const L = S.logs[d];
+    const s = daySummary(L);
+    const wName = presetName(L.presetId);
+    const daySessions = [];
+
     L.exercises.forEach((e) => {
       const info = ex(e.exId);
-      e.sets.forEach((s, j) => {
-        if (!setHasData(s)) return;
-        const w = num(s.w), r = num(s.r);
+      e.sets.forEach((st, j) => {
+        if (!setHasData(st)) return;
+        const w = num(st.w), r = num(st.r);
         const isSec = info.unit === 'sec';
-        log.push([d, wd(d), presetName(L.presetId), info.name, EQUIPMENT[info.equipment], musclesText(info), j + 1,
-          w === '' ? 0 : w, r === '' ? 0 : r, isSec ? 0 : round1((+w || 0) * (+r || 0)), isSec ? '' : e1rm(+w || 0, +r || 0) || '', s.done ? 'Yes' : 'No']);
+        log.push([d, wd(d), wName, info.name, EQUIPMENT[info.equipment], musclesText(info), j + 1,
+          w === '' ? 0 : w, r === '' ? 0 : r, isSec ? 0 : round1((+w || 0) * (+r || 0)), isSec ? '' : e1rm(+w || 0, +r || 0) || '', st.done ? 'Yes' : 'No', fmtTime(st.t)]);
       });
     });
+    if (s.sets || L.session) {
+      daySessions.push({ sort: s.start || 0, row: [d, wd(d), 'Strength', wName, fmtTime(s.start), fmtTime(s.end), s.workoutMin || '', s.sets, s.volume, '', '', ''] });
+    }
     (L.cardio || []).forEach((c) => {
       const pace = c.min && c.km ? round1(c.min / c.km) : '';
-      cardio.push([d, wd(d), c.type, num(c.min), num(c.km), num(c.steps), num(c.kcal), pace]);
+      const end = c.end || (c.start && c.min ? c.start + c.min * 60000 : null);
+      cardio.push([d, wd(d), fmtTime(c.start), fmtTime(end), c.type, num(c.min), num(c.km), num(c.steps), num(c.kcal), pace, s.sets ? wName : '']);
+      daySessions.push({ sort: c.start || Number.MAX_SAFE_INTEGER, row: [d, wd(d), 'Cardio', c.type, fmtTime(c.start), fmtTime(end), num(c.min), '', '', num(c.km), num(c.steps), num(c.kcal)] });
     });
-    const s = daySummary(L);
-    summary.push([d, wd(d), presetName(L.presetId), s.exercises, s.sets, s.reps, s.volume, s.cardioMin, s.cardioKm, s.steps, S.bodyweight[d] ?? '', L.notes || '']);
+    daySessions.sort((a, b) => a.sort - b.sort).forEach((x) => sessions.push(x.row));
+
+    report.push([d, wd(d), s.sets ? wName : (L.presetId ? wName + ' (not done)' : 'Rest Day'), fmtTime(s.start), fmtTime(s.end), s.workoutMin || '',
+      s.exercises, s.sets, s.reps, s.volume, s.cardioCount, s.cardioTypes, s.cardioMin, s.cardioKm, s.steps, s.kcal, s.activeMin,
+      S.bodyweight[d] ?? '', L.notes || '']);
   });
+
+  // totals row for the report
+  if (report.length > 1) {
+    const col = (i) => report.slice(1).reduce((a, r) => a + (+r[i] || 0), 0);
+    report.push(['TOTAL', '', `${report.length - 1} days`, '', '', col(5), '', col(7), col(8), round1(col(9)), col(10), '', round1(col(12)), round1(col(13)), col(14), col(15), round1(col(16)), '', '']);
+  }
 
   const bwRows = [['Date', 'Day', 'Weight (kg)', 'Change (kg)']];
   bw.forEach((d, i) => bwRows.push([d, wd(d), +S.bodyweight[d], i ? round1(S.bodyweight[d] - S.bodyweight[bw[i - 1]]) : '']));
@@ -731,9 +1109,10 @@ function exportExcel() {
     ws['!autofilter'] = { ref: XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: Math.max(0, rows.length - 1), c: rows[0].length - 1 } }) };
     XLSX.utils.book_append_sheet(wb, ws, name);
   };
-  add(log, 'Workout Log', [12, 11, 16, 28, 11, 26, 5, 11, 10, 12, 13, 10]);
-  add(summary, 'Daily Summary', [12, 11, 16, 10, 6, 10, 12, 12, 13, 9, 16, 40]);
-  add(cardio, 'Cardio', [12, 11, 18, 14, 13, 9, 14, 13]);
+  add(report, 'Daily Report', [12, 11, 18, 13, 12, 13, 10, 6, 10, 12, 15, 20, 12, 13, 9, 14, 16, 16, 40]);
+  add(sessions, 'Sessions', [12, 11, 10, 20, 8, 8, 14, 6, 12, 13, 9, 14]);
+  add(log, 'Workout Log', [12, 11, 16, 28, 11, 26, 5, 11, 10, 12, 13, 10, 7]);
+  add(cardio, 'Cardio', [12, 11, 8, 8, 18, 14, 13, 9, 14, 13, 18]);
   add(bwRows, 'Body Weight', [12, 11, 12, 12]);
   add(prRows, 'PRs', [28, 13, 15, 12, 18, 12, 10, 9]);
 
@@ -741,18 +1120,67 @@ function exportExcel() {
   toast('Excel file downloaded ✅');
 }
 
-/* ---------- modal ---------- */
+/* ---------- modals ---------- */
 function renderModal() {
   const m = ui.modal;
   if (!m) return;
   const el = $('#modal');
   el.classList.remove('hidden');
-  let body = '';
-  if (m.type === 'add' || m.type === 'swap') body = modalPicker(m);
-  else if (m.type === 'custom') body = modalCustom(m);
-  el.innerHTML = `<div class="sheet">${body}</div>`;
+  const views = { add: modalPicker, swap: modalPicker, custom: modalCustom, finish: modalFinish, summary: modalSummary, cardioStop: modalCardioStop };
+  el.innerHTML = `<div class="sheet">${views[m.type](m)}</div>`;
   const search = $('#pick-search');
   if (search && m.focus) { search.focus(); search.setSelectionRange(search.value.length, search.value.length); }
+}
+
+function modalFinish() {
+  const log = S.logs[S.active.date];
+  const s = daySummary(log);
+  const lastT = lastSetTime(log);
+  const showLast = lastT && Date.now() - lastT > 10 * 60000 && lastT > log.session.start;
+  const remaining = log.exercises.reduce((a, e) => a + e.sets.filter((x) => !x.done).length, 0);
+  return `
+    <div class="row between"><h3>Finish workout?</h3><button class="icon" data-action="modal-close" aria-label="Close">✕</button></div>
+    <div class="clock" data-clock="workout"></div>
+    <p class="muted small">${setsTxt(s.sets)} done · ${fmtNum(s.volume)} kg${remaining ? ` · <b>${remaining}</b> sets not ticked` : ''}</p>
+    <button class="btn big good" data-action="finish-now">✓ Finish now</button>
+    ${showLast ? `<button class="btn ghost" data-action="finish-at-last">Forgot to stop? End at last set (${fmtTime(lastT)})</button>` : ''}
+    <button class="btn ghost" data-action="modal-close">Keep going</button>`;
+}
+
+function modalSummary(m) {
+  const log = S.logs[m.date];
+  const s = daySummary(log);
+  const prs = newPRs(m.date);
+  return `
+    <div class="center">
+      <div class="big-emoji">🎉</div>
+      <h3>Workout complete!</h3>
+      <div class="muted">${esc(presetName(log.presetId))} · ${fmtTime(s.start)}–${fmtTime(s.end)}</div>
+    </div>
+    <div class="stats">
+      <div><b>${s.workoutMin}</b><span>minutes</span></div>
+      <div><b>${s.exercises}</b><span>exercises</span></div>
+      <div><b>${s.sets}</b><span>sets</span></div>
+      <div><b>${fmtNum(s.volume)}</b><span>kg volume</span></div>
+    </div>
+    ${prs.length ? `<div class="prbox"><b>🏆 New PRs</b>${prs.map((p) => `<div>${esc(p.name)} — ${p.w}kg × ${p.r} (e1RM ${p.e1rm})</div>`).join('')}</div>` : ''}
+    <button class="btn big" data-action="summary-cardio">🏃 Add cardio now</button>
+    <button class="btn ghost" data-action="summary-home">Done</button>`;
+}
+
+function modalCardioStop() {
+  const c = S.activeCardio;
+  const mins = round1((Date.now() - c.start) / 60000);
+  return `
+    <div class="row between"><h3>Save ${esc(c.type)}</h3><button class="icon" data-action="modal-close" aria-label="Close">✕</button></div>
+    <p class="muted small">${fmtTime(c.start)}–${fmtTime(Date.now())}. Add the numbers from the machine or your phone.</p>
+    <form class="cardio-form" data-action="cardio-save">
+      <label class="field"><span>Minutes</span><input name="min" type="number" inputmode="decimal" step="any" min="0" value="${mins}"></label>
+      <label class="field"><span>Distance (km)</span><input name="km" type="number" inputmode="decimal" step="any" min="0" placeholder="opt."></label>
+      <label class="field"><span>Steps</span><input name="steps" type="number" inputmode="numeric" step="1" min="0" placeholder="opt."></label>
+      <label class="field"><span>kcal</span><input name="kcal" type="number" inputmode="numeric" step="1" min="0" placeholder="opt."></label>
+      <button class="btn" type="submit">Save cardio</button>
+    </form>`;
 }
 
 function modalPicker(m) {
@@ -816,6 +1244,7 @@ function pickExercise(id) {
       const last = lastSession(id, ui.date);
       const n = last ? Math.max(1, last.sets.length) : 3;
       log.exercises.push({ exId: id, target: null, sets: Array.from({ length: n }, () => ({ w: '', r: '', done: false })) });
+      if (S.active && S.active.date === ui.date) S.active.idx = log.exercises.length - 1;
     } else {
       S.presets[ui.editPreset].items.push({ exId: id, sets: 3, reps: 10 });
     }
@@ -840,60 +1269,77 @@ function pickExercise(id) {
 }
 
 /* ---------- events ---------- */
+function goTab(tab) {
+  ui.tab = tab;
+  if (tab !== 'more') ui.editPreset = null;
+  if (tab === 'workout' && S.active) ui.date = S.active.date;
+  if (tab === 'cardio' && S.activeCardio) ui.date = S.activeCardio.date;
+  render();
+  window.scrollTo(0, 0);
+}
+
 document.addEventListener('click', (ev) => {
   const nav = ev.target.closest('.bottomnav button');
-  if (nav) {
-    ui.tab = nav.dataset.tab;
-    if (ui.tab !== 'plan') ui.editPreset = null;
-    render();
-    window.scrollTo(0, 0);
-    return;
-  }
-  if (ev.target.id === 'modal') { closeModal(); return; }
+  if (nav) { goTab(nav.dataset.tab); return; }
+  if (ev.target.id === 'modal') { if (ui.modal?.type !== 'summary') closeModal(); return; }
   const t = ev.target.closest('[data-action]');
   if (!t || t.tagName === 'FORM' || t.tagName === 'SELECT' || (t.tagName === 'INPUT' && t.type !== 'button')) return;
   const a = t.dataset.action;
   const i = +t.dataset.i, j = +t.dataset.j;
 
   switch (a) {
+    case 'go-home': goTab('home'); return;
+    case 'goto-session': goTab('workout'); return;
+    case 'goto-cardio': if (!S.activeCardio && ui.tab === 'home') ui.date = todayStr(); goTab('cardio'); return;
+    case 'goto-workout': ui.date = t.dataset.date; goTab('workout'); return;
+    case 'goto-more': ui.moreTab = t.dataset.sub; goTab('more'); return;
+    case 'more-tab': ui.moreTab = t.dataset.sub; ui.editPreset = null; break;
+    case 'start-workout': startWorkout(t.dataset.date); return;
     case 'day-prev': ui.date = addDays(ui.date, -1); break;
     case 'day-next': ui.date = addDays(ui.date, 1); break;
     case 'day-today': ui.date = todayStr(); break;
+
+    /* session navigation */
+    case 'sess-go': S.active.idx = i; save(); render(); window.scrollTo(0, 0); return;
+    case 'sess-next': S.active.idx++; save(); render(); window.scrollTo(0, 0); return;
+    case 'sess-prev': S.active.idx = Math.max(0, S.active.idx - 1); save(); render(); window.scrollTo(0, 0); return;
+    case 'finish-open': openModal({ type: 'finish' }); return;
+    case 'finish-now': closeModal(); stopTimer(); finishWorkout(Date.now()); return;
+    case 'finish-at-last': closeModal(); stopTimer(); finishWorkout(lastSetTime(S.logs[S.active.date]) + 60000); return;
+    case 'summary-cardio': ui.date = ui.modal.date; closeModal(); goTab('cardio'); return;
+    case 'summary-home': closeModal(); goTab('home'); return;
+
+    /* sets */
     case 'set-done': {
       const log = ensureDay(ui.date);
-      const e = log.exercises[i], s = e.sets[j];
+      const s = log.exercises[i].sets[j];
       if (!s.done) {
-        // fill blanks from placeholders (last time / target)
         const row = t.closest('tr');
         const [wIn, rIn] = row.querySelectorAll('input');
         if (s.w === '' && wIn.placeholder !== '') s.w = +wIn.placeholder;
         if (s.r === '' && rIn.placeholder !== '') s.r = +rIn.placeholder;
         if (s.r === '' || s.r === 0) { toast('Enter reps first'); rIn.focus(); return; }
         s.done = true;
+        s.t = Date.now();
         if (S.settings.autoTimer) startTimer();
-      } else s.done = false;
+      } else { s.done = false; delete s.t; }
       save();
       break;
     }
     case 'set-add': {
-      const log = ensureDay(ui.date);
-      const sets = log.exercises[i].sets;
+      const sets = ensureDay(ui.date).exercises[i].sets;
       const prev = sets[sets.length - 1];
       sets.push({ w: prev ? prev.w : '', r: '', done: false });
       save();
       break;
     }
-    case 'set-del': {
-      const log = ensureDay(ui.date);
-      log.exercises[i].sets.splice(j, 1);
-      save();
-      break;
-    }
+    case 'set-del': ensureDay(ui.date).exercises[i].sets.splice(j, 1); save(); break;
     case 'ex-del': {
       const log = ensureDay(ui.date);
       const e = log.exercises[i];
       if (e.sets.some(setHasData) && !confirm(`Remove ${ex(e.exId).name} and its logged sets?`)) return;
       log.exercises.splice(i, 1);
+      if (S.active && S.active.date === ui.date) S.active.idx = Math.min(S.active.idx, Math.max(0, log.exercises.length - 1));
       save();
       break;
     }
@@ -918,7 +1364,6 @@ document.addEventListener('click', (ev) => {
     case 'pick': pickExercise(t.dataset.id); return;
     case 'pick-muscle': ui.modal.muscle = ui.modal.muscle === t.dataset.m ? null : t.dataset.m; ui.modal.focus = false; renderModal(); return;
     case 'pick-equip': ui.modal.equip = ui.modal.equip === t.dataset.e ? null : t.dataset.e; ui.modal.focus = false; renderModal(); return;
-    case 'swap-preset': return;
     case 'custom-muscle': {
       const m = ui.modal, f = t.dataset.f, k = t.dataset.m, other = f === 'primary' ? 'secondary' : 'primary';
       m[f] = m[f].includes(k) ? m[f].filter((x) => x !== k) : [...m[f], k];
@@ -933,14 +1378,28 @@ document.addEventListener('click', (ev) => {
       save();
       break;
     }
+
+    /* rest timer */
     case 'timer-start': startTimer(); return;
     case 'timer-stop': stopTimer(); return;
     case 'timer-adj': adjustTimer(+t.dataset.v); return;
-    case 'cardio-del': {
-      ensureDay(ui.date).cardio.splice(+t.dataset.k, 1);
-      save();
-      break;
+
+    /* cardio */
+    case 'cardio-start': {
+      const type = $('#cardio-type').value;
+      S.settings.lastCardio = type;
+      startCardio(type);
+      return;
     }
+    case 'cardio-stop': openModal({ type: 'cardioStop' }); return;
+    case 'cardio-discard':
+      if (!confirm('Discard this cardio session without saving?')) return;
+      S.activeCardio = null; save(); break;
+    case 'cardio-del':
+      if (!confirm('Delete this cardio entry?')) return;
+      ensureDay(ui.date).cardio.splice(+t.dataset.k, 1); save(); break;
+
+    /* plan */
     case 'preset-edit': ui.editPreset = t.dataset.id; window.scrollTo(0, 0); break;
     case 'preset-close': ui.editPreset = null; break;
     case 'preset-new': {
@@ -976,7 +1435,8 @@ document.addEventListener('click', (ev) => {
       break;
     }
     case 'pitem-del': S.presets[ui.editPreset].items.splice(i, 1); save(); break;
-    case 'goto-day': ui.date = t.dataset.date; ui.tab = 'today'; window.scrollTo(0, 0); break;
+
+    /* body / export / backup */
     case 'bw-del':
       if (!confirm('Delete this body-weight entry?')) return;
       delete S.bodyweight[t.dataset.date]; save(); break;
@@ -984,10 +1444,7 @@ document.addEventListener('click', (ev) => {
       const n = +t.dataset.n;
       ui.exportTo = todayStr();
       if (n) ui.exportFrom = addDays(todayStr(), -n + 1);
-      else {
-        const first = [...Object.keys(S.logs), ...Object.keys(S.bodyweight)].sort()[0];
-        ui.exportFrom = first || todayStr();
-      }
+      else ui.exportFrom = [...Object.keys(S.logs), ...Object.keys(S.bodyweight)].sort()[0] || todayStr();
       break;
     }
     case 'export-xlsx': exportExcel(); return;
@@ -1017,13 +1474,14 @@ document.addEventListener('change', (ev) => {
   switch (a) {
     case 'date-pick': if (t.value) { ui.date = t.value; render(); } return;
     case 'day-preset': {
+      const date = t.dataset.date || ui.date;
       const pid = t.value || null;
-      const log = getDay(ui.date);
+      const log = getDay(date);
       const hasSets = log.exercises.some((e) => e.sets.some(setHasData));
       if (hasSets && !confirm('Switch workout? Exercises without logged sets will be replaced by the new preset; logged ones are kept.')) { render(); return; }
       const keep = log.exercises.filter((e) => e.sets.some(setHasData));
       const fresh = exercisesFromPreset(pid).filter((e) => !keep.some((k) => k.exId === e.exId));
-      const L = ensureDay(ui.date);
+      const L = ensureDay(date);
       L.presetId = pid;
       L.exercises = [...keep, ...fresh];
       save(); render();
@@ -1059,8 +1517,7 @@ document.addEventListener('change', (ev) => {
         const data = JSON.parse(txt);
         if (!data || typeof data !== 'object' || !data.logs || !data.presets) throw new Error('bad file');
         if (!confirm('Replace ALL data on this device with the backup?')) return;
-        const d = defaultState();
-        S = { ...d, ...data, settings: { ...d.settings, ...(data.settings || {}) } };
+        S = migrate(data);
         save(); render(); toast('Backup restored ✅');
       }).catch(() => toast('That file is not a valid Gym Tracker backup.'));
       return;
@@ -1083,9 +1540,23 @@ document.addEventListener('submit', (ev) => {
   const fd = Object.fromEntries(new FormData(f));
   switch (f.dataset.action) {
     case 'cardio-add': {
-      if (!fd.min && !fd.km && !fd.steps) { toast('Enter time, distance or steps'); return; }
-      ensureDay(ui.date).cardio.push({ id: uid(), type: fd.type, min: num(fd.min), km: num(fd.km), steps: num(fd.steps), kcal: num(fd.kcal) });
+      if (!fd.min && !fd.km && !fd.steps) { toast('Enter minutes, distance or steps'); return; }
+      let start = null;
+      if (fd.time) { const [h, mi] = fd.time.split(':').map(Number); const d = parseYmd(ui.date); d.setHours(h, mi, 0, 0); start = d.getTime(); }
+      const min = num(fd.min);
+      ensureDay(ui.date).cardio.push({ id: uid(), type: fd.type, min, km: num(fd.km), steps: num(fd.steps), kcal: num(fd.kcal), start, end: start && min ? start + min * 60000 : null });
+      S.settings.lastCardio = fd.type;
       save(); render(); toast('Cardio logged');
+      return;
+    }
+    case 'cardio-save': {
+      const c = S.activeCardio;
+      if (!c) { closeModal(); return; }
+      const end = Date.now();
+      ensureDay(c.date).cardio.push({ id: uid(), type: c.type, min: num(fd.min) || round1((end - c.start) / 60000), km: num(fd.km), steps: num(fd.steps), kcal: num(fd.kcal), start: c.start, end });
+      S.activeCardio = null;
+      ui.date = c.date;
+      save(); closeModal(); render(); toast('Cardio saved ✅');
       return;
     }
     case 'bw-add': {
@@ -1112,8 +1583,7 @@ document.addEventListener('submit', (ev) => {
 });
 
 document.addEventListener('keydown', (ev) => {
-  if (ev.key === 'Escape' && ui.modal) closeModal();
-  // Enter in a set input jumps to the next input
+  if (ev.key === 'Escape' && ui.modal && ui.modal.type !== 'summary') closeModal();
   if (ev.key === 'Enter' && ev.target.matches('table.sets input')) {
     ev.preventDefault();
     const inputs = [...document.querySelectorAll('table.sets input')];
@@ -1123,11 +1593,11 @@ document.addEventListener('keydown', (ev) => {
   }
 });
 
-/* keep "Today" correct if the app stays open past midnight */
+/* keep "today" correct if the app stays open past midnight */
 let lastToday = todayStr();
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible' || lastToday === todayStr()) return;
-  if (ui.date === lastToday) ui.date = todayStr();
+  if (ui.date === lastToday && !S.active) ui.date = todayStr();
   lastToday = todayStr();
   if (!ui.modal && document.activeElement?.tagName !== 'INPUT') render();
 });

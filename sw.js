@@ -1,5 +1,5 @@
 /* Offline cache: serve from network when online (so updates show), fall back to cache offline. */
-const CACHE = 'gym-tracker-v1';
+const CACHE = 'gym-tracker-v2';
 const ASSETS = [
   './', './index.html', './css/style.css', './manifest.webmanifest', './icons/icon.svg',
   './js/data.js', './js/anatomy.js', './js/charts.js', './js/app.js', './vendor/xlsx.full.min.js',
